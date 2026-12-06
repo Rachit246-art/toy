@@ -117,8 +117,10 @@ const ToyManagement: React.FC = () => {
       setImageFile(null); setImagePreview(''); setGalleryFiles([]);
       if (fileInputRef.current) fileInputRef.current.value = '';
       setProductMsg('✅ Toy added!'); fetchProducts();
-    } catch (err) {
-      setProductMsg('❌ Failed to add toy.');
+    } catch (err: any) {
+      console.error(err);
+      const errMsg = err.response?.data?.message || err.response?.data?.error || err.message || 'Failed to add toy.';
+      setProductMsg(`❌ ${errMsg}`);
     } finally { setUploading(false); }
   };
 

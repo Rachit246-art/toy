@@ -21,16 +21,6 @@ if (!empty($newQueryString)) {
 // Initialize cURL
 $ch = curl_init($targetUrl);
 
-// Forward the request method
-$requestMethod = $_SERVER['REQUEST_METHOD'];
-curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $requestMethod);
-
-// Forward the request body for POST/PUT/PATCH
-if ($requestMethod === 'POST' || $requestMethod === 'PUT' || $requestMethod === 'PATCH') {
-    $requestBody = file_get_contents('php://input');
-    curl_setopt($ch, CURLOPT_POSTFIELDS, $requestBody);
-}
-
 // Polyfill for getallheaders() on Nginx/PHP-FPM if necessary
 if (!function_exists('getallheaders')) {
     function getallheaders() {
@@ -48,16 +38,67 @@ if (!function_exists('getallheaders')) {
     }
 }
 
-// Forward request headers
+// Extract headers and check for multipart boundary
 $headers = array();
+$contentTypeHeader = '';
+$boundary = '';
+
 foreach (getallheaders() as $name => $value) {
-    // Ignore headers that cause routing conflicts or are handled by cURL
     $nameLower = strtolower($name);
+    if ($nameLower === 'content-type') {
+        $contentTypeHeader = $value;
+        if (preg_match('/boundary=(.*)$/i', $contentTypeHeader, $matches)) {
+            $boundary = trim($matches[1], '"');
+        }
+    }
+    // Ignore headers that cause routing conflicts or are handled by cURL
     if ($nameLower !== 'host' && $nameLower !== 'content-length' && $nameLower !== 'accept-encoding') {
         $headers[] = $name . ': ' . $value;
     }
 }
 curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+
+// Forward the request method
+$requestMethod = $_SERVER['REQUEST_METHOD'];
+curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $requestMethod);
+
+// Forward the request body for POST/PUT/PATCH
+if ($requestMethod === 'POST' || $requestMethod === 'PUT' || $requestMethod === 'PATCH') {
+    if ($boundary && !empty($_FILES)) {
+        // php://input is empty for multipart forms in PHP, we MUST reconstruct the payload
+        $data = '';
+        foreach ($_POST as $name => $value) {
+            $data .= "--" . $boundary . "\r\n";
+            $data .= "Content-Disposition: form-data; name=\"" . $name . "\"\r\n\r\n";
+            $data .= $value . "\r\n";
+        }
+        foreach ($_FILES as $name => $file) {
+            if (is_array($file['name'])) {
+                for ($i = 0; $i < count($file['name']); $i++) {
+                    if ($file['error'][$i] == UPLOAD_ERR_OK) {
+                        $data .= "--" . $boundary . "\r\n";
+                        $data .= "Content-Disposition: form-data; name=\"" . $name . "\"; filename=\"" . $file['name'][$i] . "\"\r\n";
+                        $data .= "Content-Type: " . $file['type'][$i] . "\r\n\r\n";
+                        $data .= file_get_contents($file['tmp_name'][$i]) . "\r\n";
+                    }
+                }
+            } else {
+                if ($file['error'] == UPLOAD_ERR_OK) {
+                    $data .= "--" . $boundary . "\r\n";
+                    $data .= "Content-Disposition: form-data; name=\"" . $name . "\"; filename=\"" . $file['name'] . "\"\r\n";
+                    $data .= "Content-Type: " . $file['type'] . "\r\n\r\n";
+                    $data .= file_get_contents($file['tmp_name']) . "\r\n";
+                }
+            }
+        }
+        $data .= "--" . $boundary . "--\r\n";
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
+    } else {
+        // Normal JSON or URL-encoded payload
+        $requestBody = file_get_contents('php://input');
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $requestBody);
+    }
+}
 
 // Configure cURL options
 curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
@@ -72,7 +113,6 @@ $response = curl_exec($ch);
 if (curl_errno($ch)) {
     header('HTTP/1.1 500 Internal Server Error');
     echo json_encode(array('error' => 'Proxy Error: ' . curl_error($ch)));
-    curl_close($ch);
     exit;
 }
 
@@ -84,8 +124,6 @@ $responseBody = substr($response, $headerSize);
 // Forward the HTTP status code
 $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 http_response_code($httpCode);
-
-curl_close($ch);
 
 // Forward response headers back to the client
 $headersArray = explode("\r\n", $responseHeaders);

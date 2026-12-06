@@ -51,6 +51,7 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json());
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 const PORT       = process.env.PORT        || 5000;
 const JWT_SECRET = process.env.JWT_SECRET  || 'supersecretpigglitzkey';
@@ -64,56 +65,84 @@ const MONGO_HOST3 = 'ac-kxdsipc-shard-00-02.m8mypwk.mongodb.net:27017';
 const MONGO_URI = process.env.MONGODB_URI ||
   `mongodb://${MONGO_USER}:${MONGO_PASS}@${MONGO_HOST1},${MONGO_HOST2},${MONGO_HOST3}/toy_store?ssl=true&replicaSet=atlas-u6vim9-shard-0&authSource=admin&retryWrites=true&w=majority`;
 
-// ── Cloudinary config ──
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key:    process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-});
+// ── Robust Upload Configuration (Cloudinary + Local Fallback) ──
+const fs = require('fs');
+const localUploadsDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(localUploadsDir)) fs.mkdirSync(localUploadsDir);
 
-// ── Multer + Cloudinary storage for images ──
-const storage = new CloudinaryStorage({
-  cloudinary,
-  params: {
-    folder: 'pigglitz_products',
-    allowed_formats: ['jpg', 'jpeg', 'png', 'webp', 'gif'],
-    transformation: [{ width: 800, height: 800, crop: 'limit', quality: 'auto' }],
-  },
-});
-const upload = multer({ storage });
+const useCloudinary = !!(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET);
 
-// ── Multer + Cloudinary storage for reels (images + videos) ──
-const reelStorage = new CloudinaryStorage({
-  cloudinary,
-  params: (req, file) => {
-    if (file.mimetype.startsWith('video/')) {
-      return {
-        folder: 'pigglitz_reels',
-        resource_type: 'video',
-        allowed_formats: ['mp4', 'mov', 'webm'],
+if (useCloudinary) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key:    process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+  });
+}
+
+const getStorage = (folderName, type = 'image') => {
+  if (useCloudinary) {
+    return new CloudinaryStorage({
+      cloudinary,
+      params: (req, file) => {
+        if (file.mimetype.startsWith('video/')) {
+          return { folder: folderName, resource_type: 'video', allowed_formats: ['mp4', 'mov', 'webm'] };
+        }
+        return { folder: folderName, resource_type: 'image', allowed_formats: ['jpg', 'jpeg', 'png', 'webp', 'gif'], transformation: [{ quality: 'auto' }] };
+      }
+    });
+  } else {
+    return multer.diskStorage({
+      destination: (req, file, cb) => cb(null, localUploadsDir),
+      filename: (req, file, cb) => cb(null, Date.now() + '-' + Math.round(Math.random() * 1E9) + path.extname(file.originalname))
+    });
+  }
+};
+
+const rawUpload = multer({ storage: getStorage('pigglitz_products') });
+const rawUploadReel = multer({ storage: getStorage('pigglitz_reels') });
+const rawUploadSlide = multer({ storage: getStorage('pigglitz_slides') });
+
+// Wrapper to catch multer errors and normalize local paths
+const safeUpload = (multerMiddleware) => {
+  return (req, res, next) => {
+    multerMiddleware(req, res, (err) => {
+      if (err) {
+        console.error("Upload Error:", err);
+        return res.status(500).json({ message: 'File upload failed: ' + err.message, error: err.toString() });
+      }
+      
+      const processFile = (file) => {
+         if (file && file.filename && file.path && !file.path.startsWith('http')) {
+             file.path = '/uploads/' + file.filename;
+         }
       };
-    }
-    return {
-      folder: 'pigglitz_reels',
-      resource_type: 'image',
-      allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
-      transformation: [{ width: 600, height: 900, crop: 'fill', quality: 'auto' }],
-    };
-  },
-});
-const uploadReel = multer({ storage: reelStorage });
+      
+      if (req.file) processFile(req.file);
+      if (req.files) {
+         if (Array.isArray(req.files)) req.files.forEach(processFile);
+         else Object.values(req.files).forEach(arr => arr.forEach(processFile));
+      }
+      next();
+    });
+  };
+};
 
-// ── Multer + Cloudinary storage for hero slides ──
-const slideStorage = new CloudinaryStorage({
-  cloudinary,
-  params: {
-    folder: 'pigglitz_slides',
-    resource_type: 'image',
-    allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
-    transformation: [{ width: 1200, height: 1200, crop: 'limit', quality: 'auto' }],
-  },
-});
-const uploadSlide = multer({ storage: slideStorage });
+const upload = {
+  single: (field) => safeUpload(rawUpload.single(field)),
+  fields: (fields) => safeUpload(rawUpload.fields(fields)),
+  array: (field, maxCount) => safeUpload(rawUpload.array(field, maxCount))
+};
+const uploadReel = {
+  single: (field) => safeUpload(rawUploadReel.single(field)),
+  fields: (fields) => safeUpload(rawUploadReel.fields(fields)),
+  array: (field, maxCount) => safeUpload(rawUploadReel.array(field, maxCount))
+};
+const uploadSlide = {
+  single: (field) => safeUpload(rawUploadSlide.single(field)),
+  fields: (fields) => safeUpload(rawUploadSlide.fields(fields)),
+  array: (field, maxCount) => safeUpload(rawUploadSlide.array(field, maxCount))
+};
 
 // Models
 const ReviewSchema = new mongoose.Schema({
@@ -1568,6 +1597,18 @@ app.get('/seo/product/:slug', async (req, res) => {
     console.error("SEO render error:", err);
     res.status(500).send("SEO Error");
   }
+});
+
+// Global error handling middleware for API routes
+app.use((err, req, res, next) => {
+  console.error("Global Error Handler Caught:", err);
+  if (req.path.startsWith('/api/')) {
+    return res.status(err.status || 500).json({ 
+      message: err.message || 'Internal Server Error',
+      error: err.toString()
+    });
+  }
+  next(err);
 });
 
 // Anything that doesn't match the above API routes, send back the index.html file
